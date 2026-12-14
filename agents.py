@@ -11,7 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from openai import LengthFinishReasonError
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, create_model, field_validator
 
 import ingest
 
@@ -277,8 +277,8 @@ def _strip_repeated_title(content: str, title: str) -> str:
 
 
 def write_section(session_id: str, profile: ClientProfile, research: ResearchDigest,
-                  outline: Outline, section: OutlineSection, instruction: str = "") -> str:
-    """Write (or rewrite) one section. Used by the Writer and later by the Reviser.
+                  outline: Outline, section: OutlineSection) -> str:
+    """Write one section of the proposal.
 
     Two retrievals feed each section:
     - the client's own words: transcript chunks of this session, searched by the section's purpose
@@ -290,8 +290,7 @@ def write_section(session_id: str, profile: ClientProfile, research: ResearchDig
     examples = [e for e in research["excerpts"] if e["section_type"] in section.topics][:EXAMPLES_PER_SECTION]
     outline_text = "\n".join(f"- {s.title}: {s.purpose}" for s in outline.sections)
     open_questions = "\n".join(f"- {m.field}: {m.reason}" for m in profile.missing_or_unclear) or "(none)"
-    if "cover" in section.topics:
-        instruction = f"{COVER_INSTRUCTION}\n{instruction}".strip()
+    cover_instruction = f"\n\n{COVER_INSTRUCTION}" if "cover" in section.topics else ""
 
     user = (f"CLIENT PROFILE:\n{profile.model_dump_json(indent=2, exclude={'missing_or_unclear'})}\n\n"
             f"OPEN QUESTIONS (missing or unclear, not yet confirmed by the client):\n{open_questions}\n\n"
@@ -301,7 +300,7 @@ def write_section(session_id: str, profile: ClientProfile, research: ResearchDig
             f"EXAMPLES FROM OTHER COMPANIES' PROPOSALS (style only, do not copy facts):\n"
             + ("\n\n".join(f"[{e['heading']}]\n{e['text']}" for e in examples) or "(none)") + "\n\n"
             f'Now write the section "{section.title}". Its purpose: {section.purpose}'
-            + (f"\n\n{instruction}" if instruction else ""))
+            + cover_instruction)
     reply = llm.bind(temperature=WRITER_TEMPERATURE).invoke([SystemMessage(WRITE_PROMPT), HumanMessage(user)])
     return _strip_repeated_title(reply.content, section.title)
 
@@ -315,3 +314,102 @@ def write_sections(session_id: str, profile: ClientProfile, research: ResearchDi
         content = write_section(session_id, profile, research, outline, section)
         sections.append({"key": section.key, "title": section.title, "content": content})
     return sections
+
+
+# --- Agent 4: Router ---------------------------------------------------------------------
+
+class Route(BaseModel):
+    intent: Literal["question", "revision", "approve", "other"]
+
+
+ROUTER_PROMPT = """Classify a consultant's message about a proposal draft for their client.
+
+- question: asks about the client or what was said in the call ("what did they say about the deadline?")
+- revision: asks to change, add or remove something in the proposal, or gives a correction or new
+  information ("make the timeline more detailed", "the budget is confirmed at $80k")
+- approve: says the draft is good or final ("looks good", "approved, thanks")
+- other: greetings, thanks or anything else"""
+
+
+def route_message(text: str) -> str:
+    """Agent 4: decide which agent handles a text message. (File uploads are routed in code.)"""
+    return structured_call(Route, ROUTER_PROMPT, f"Message: {text}").intent
+
+
+# --- Agent 5: Q&A and Reviser ----------------------------------------------------------------
+
+QA_CHUNKS = 3
+
+
+class SearchQuery(BaseModel):
+    query: str = Field(description="3 to 8 words naming the topic to look for, plus closely related words")
+
+
+QUERY_PROMPT = """Turn a consultant's question about a client call into a short search query for the
+call transcript. Name the topic and add closely related words the client might have used.
+Example: "what did they say about cost?" -> "budget cost price money board approval"."""
+
+QA_PROMPT = """You answer a consultant's question about a client discovery call.
+
+Use only the transcript excerpts given. Say who said what. If the excerpts do not answer the
+question, say that the transcript doesn't cover it. Do not guess. Be brief: 2 to 5 sentences."""
+
+
+def answer_question(session_id: str, question: str) -> str:
+    """Q&A: RAG over this session's transcript chunks only (metadata filter on session_id).
+
+    The question is first rewritten into a topical search query. Embedding the raw question
+    works badly: its filler words ("what did the client say about...") match every chunk of a
+    client call equally, and in testing pushed the chunk about the deadline down to 4th place.
+    """
+    query = structured_call(SearchQuery, QUERY_PROMPT, f"Question: {question}").query
+    hits = ingest.search_transcript(session_id, query, k=QA_CHUNKS)
+    log.info("Q&A search query %r -> %d chunks", query, len(hits))
+    excerpts = "\n\n---\n\n".join(f"[{hit['filename']}]\n{hit['text']}" for hit in hits)
+    reply = llm.invoke([SystemMessage(QA_PROMPT),
+                        HumanMessage(f"TRANSCRIPT EXCERPTS:\n{excerpts}\n\nQUESTION: {question}")])
+    return reply.content.strip()
+
+
+PICK_SECTION_PROMPT = """A consultant asked for a change to a proposal. Pick the ONE section the change
+is about. If the request is a correction (e.g. a new budget figure), pick the section where that
+information mainly belongs."""
+
+
+def pick_section(request: str, sections: list[dict]) -> str:
+    """Return the key of the one section to revise.
+
+    The schema is built at runtime so `key` can only be one of the existing section keys:
+    llama-server's grammar makes any other value impossible.
+    """
+    keys = tuple(s["key"] for s in sections)
+    SectionChoice = create_model("SectionChoice", key=(Literal[keys], ...))
+    listing = "\n".join(f"- {s['key']}: {s['title']}" for s in sections)
+    return structured_call(SectionChoice, PICK_SECTION_PROMPT,
+                           f"SECTIONS:\n{listing}\n\nREQUEST: {request}").key
+
+
+REVISE_PROMPT = """You revise one section of a business proposal as the consultant asks.
+
+Rules:
+- Do what the request asks. Keep the rest of the section's content unless the request says otherwise.
+- The consultant's request may contain corrections or new information: treat them as confirmed facts
+  and remove any [TO CONFIRM: ...] marker they resolve.
+- Other facts come only from the CLIENT PROFILE and WHAT THE CLIENT SAID. Do not invent anything;
+  write [TO CONFIRM: ...] for anything missing.
+- Plain text only. Separate paragraphs with a blank line. Start bullet points with "- ".
+  No markdown headings, no bold, do not repeat the section title, never write "This section".
+- At most about 400 words."""
+
+
+def revise_section(session_id: str, profile: ClientProfile, section: dict, request: str) -> str:
+    """Reviser: rewrite one existing section following the consultant's request."""
+    hits = ingest.search_transcript(session_id, f"{section['title']}: {request}", k=TRANSCRIPT_CHUNKS_PER_SECTION)
+    user = (f"CLIENT PROFILE:\n{profile.model_dump_json(indent=2)}\n\n"
+            f"WHAT THE CLIENT SAID (transcript excerpts):\n"
+            + "\n\n---\n\n".join(hit["text"] for hit in hits) + "\n\n"
+            f"CURRENT SECTION \"{section['title']}\":\n{section['content']}\n\n"
+            f"CONSULTANT'S REQUEST: {request}\n\n"
+            "Write the full revised section.")
+    reply = llm.bind(temperature=WRITER_TEMPERATURE).invoke([SystemMessage(REVISE_PROMPT), HumanMessage(user)])
+    return _strip_repeated_title(reply.content, section["title"])
