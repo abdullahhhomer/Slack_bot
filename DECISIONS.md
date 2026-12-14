@@ -22,3 +22,14 @@ Running log of design choices. Tidied into the final 1–2 page doc in the last 
 - **Known limitation:** each chunk gets one `section_type`, so `TIMELINE AND COST` is tagged `timeline` only and a `budget` filter won't return it. Accepted because it's a single file, and an unfiltered search still finds it.
 - **Idempotent ingest at startup:** each file is skipped if a chunk with that `source` already exists. Restarts are instant and a newly added proposal file is still picked up. IDs are `<file>::<n>`.
 - The keyword map is used only to *label* chunks for filtering. Retrieval itself is pure embedding similarity (`scripts/test_search.py` shows queries matching sections that share no keywords with them).
+
+## Structured state (SQLite)
+- **SQLite, not Postgres.** It's a single file (`state.db`) in the Python standard library, so there's no server or Docker. One bot process with one consultant at a time doesn't need Postgres's concurrency. The SQL is plain enough to move to Postgres later if several bot instances were needed.
+- **Plain `sqlite3`, no ORM.** Three small tables, with every query visible in `db.py`.
+- **Schema** (everything keyed by `session_id = channel:user`):
+  - `transcripts(id, session_id, filename, text, uploaded_at)`: one row per upload, so a session can have several. `id` doubles as `upload_id` in the Chroma metadata.
+  - `profiles(session_id PK, data JSON)`: the latest `ClientProfile` per session. JSON because it's produced and validated as a whole by Pydantic and never queried field by field. Upserted with `ON CONFLICT`.
+  - `sections(session_id, key, title, content, position, PK(session_id, key))`: one row per proposal section. This is what makes revision targeted: `update_section` touches one row, and the DOCX is rebuilt from all rows in `position` order.
+- **New upload = add, not replace.** `get_combined_transcript` joins all of a session's transcripts in upload order under their file names, and the pipeline re-runs on that and replaces the sections in one transaction.
+- **One short connection per function call** (a context manager that commits or rolls back, then closes). Bolt runs handlers in worker threads and sqlite3 connections shouldn't be shared across threads. For this load, opening a connection costs nothing.
+- `update_section` raises if the key doesn't exist, so a bad revision target fails loudly instead of silently doing nothing.
