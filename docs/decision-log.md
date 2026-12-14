@@ -105,3 +105,10 @@ The running log kept while building, step by step, including bugs found in testi
 - **Tested with a synthetic follow-up call** (`data/client_followup_transcript.txt`, written by me, not part of the assessment data): the board confirms an $80k ceiling, go-live moves to end of October (Q4), and ShipStation is chosen. After merging, the profile shows budget `80,000` and timeline `End of October 2026`, and the new draft has a Q4 rollout schedule and ShipStation in scope.
 - **Known limitation:** after the merge, Intake still lists budget and timeline under `missing_or_unclear`, with reasons that say "resolved in follow-up", so the Slack message still offers to mark them `[TO CONFIRM]`. The 9B model doesn't fully follow "don't flag what a later call resolved".
 - `scripts/test_persistence.py` prints what is stored per session. Every run is a fresh process, so its output is read back from disk.
+
+## Final review against the assessment brief
+Re-reading the brief against a real generated DOCX found three gaps in the proposal document, all fixed:
+- **"Budget range" was a single figure** (`Total project cost: $80,000`). When the plan prompt switched to topic names, "a budget range" became just `budget` and the word "range" was lost. Fix: per-topic content rules (`TOPIC_INSTRUCTIONS`): the budget must be a range (low to high) with what drives each end. Result: "$50,000 to $120,000" plus a `[TO CONFIRM]` on the final ceiling.
+- **Required sections weren't recognisable from their headings** ("Investment & Value", "Path to Implementation" for next steps). The brief forbids hardcoding the structure, so the planner still writes the titles, but the prompt now requires each title to name its topic in plain words. Result: "Budget: The $50k Starting Point with Flexibility", "Next Steps: Aligning on Scope and Kick-Off".
+- **The cover wasn't its own page.** `build_docx` adds a page break after the cover section.
+- Also: next steps repeated the month-by-month timeline. The next_steps content rule asks for concrete actions and owners. Result: workshop with the CEO and ops manager, a session with Raj, presenting the baseline to the board.
