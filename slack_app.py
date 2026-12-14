@@ -1,7 +1,7 @@
 """Slack Bolt app and the message handler.
 
-Routing lives here: a file upload runs the proposal pipeline. (Text messages are routed to
-the Q&A / revision agents in the next step.)
+Routing lives here: a file upload runs the proposal pipeline (detected in code, no LLM);
+a text message goes to the Router agent, then to Q&A or the Reviser.
 """
 import logging
 import os
@@ -13,6 +13,7 @@ from slack_bolt import App
 
 import db
 import ingest
+from agents import ClientProfile, answer_question, pick_section, revise_section, route_message
 from docx_builder import build_docx
 from graph import run_pipeline
 
@@ -73,6 +74,41 @@ def handle_upload(file_info: dict, channel: str, session_id: str, say, client) -
               comment="Here's the draft proposal. Ask me questions about the call, or tell me what to change.")
 
 
+def handle_text(text: str, channel: str, session_id: str, say, client) -> None:
+    """Text message: the Router agent decides whether it's a question, a revision or an approval."""
+    if not db.get_transcripts(session_id):
+        say("Upload a discovery call transcript (.txt) and I'll draft a proposal from it.")
+        return
+
+    intent = route_message(text)
+    log.info("Session %s: routed %r as %s", session_id, text, intent)
+
+    if intent == "question":
+        say("Checking the transcript…")
+        say(answer_question(session_id, text))
+        return
+
+    sections = db.get_sections(session_id)
+    if intent in ("revision", "approve") and not sections:
+        say("There's no draft yet. Upload a transcript first and I'll write one.")
+        return
+
+    if intent == "revision":
+        key = pick_section(text, sections)
+        section = next(s for s in sections if s["key"] == key)
+        say(f"Rewriting only *{section['title']}*…")
+        profile = ClientProfile.model_validate(db.get_profile(session_id))
+        db.update_section(session_id, key, revise_section(session_id, profile, section, text))
+        send_docx(client, channel, session_id, db.get_sections(session_id),
+                  comment=f"Updated *{section['title']}*. The other sections are unchanged. Anything else?")
+    elif intent == "approve":
+        send_docx(client, channel, session_id, sections,
+                  comment="Great, here's the approved proposal. Upload another transcript any time to update it.")
+    else:
+        say("I can answer questions about the call (\"what did they say about the deadline?\"), "
+            "change a section (\"make the timeline more detailed\"), or take a new transcript upload.")
+
+
 @app.event("message")
 def handle_message(event, say, client):
     # Ignore the bot's own messages (avoids reply loops) and edits/deletes/joins etc.
@@ -87,7 +123,7 @@ def handle_message(event, say, client):
         if event.get("files"):
             handle_upload(event["files"][0], channel, session_id, say, client)
         else:
-            say("Upload a discovery call transcript (.txt) and I'll draft a proposal from it.")
+            handle_text(event.get("text", ""), channel, session_id, say, client)
     except Exception:
         log.exception("Failed to handle message for session %s", session_id)
         say("Sorry, something went wrong while handling that. Please try again.")
