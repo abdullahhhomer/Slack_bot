@@ -50,5 +50,7 @@ def build_docx(sections: list[dict], path: str | Path) -> Path:
     for i, section in enumerate(sections):
         document.add_heading(section["title"], level=0 if i == 0 else 1)
         _add_content(document, section["content"])
+        if i == 0:
+            document.add_page_break()  # the cover is a page of its own
     document.save(path)
     return path
