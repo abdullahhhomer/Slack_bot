@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from ingest import ingest_proposals
 from slack_app import app as slack_app
 
 load_dotenv()
@@ -40,6 +41,9 @@ async def lifespan(_: FastAPI):
             r"D:\Devdaa\models\start-huihui.ps1",
             LLM_BASE_URL,
         )
+
+    # Load past proposals into Chroma (files already ingested are skipped).
+    ingest_proposals()
 
     # connect() opens the Socket Mode websocket in a background thread and returns,
     # so FastAPI keeps serving. start() would block forever.
