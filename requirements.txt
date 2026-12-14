@@ -1,0 +1,24 @@
+# Pinned to the versions tested with Python 3.12.
+
+# Web server
+fastapi==0.168.0
+uvicorn==0.56.0
+
+# Slack bot (Socket Mode)
+slack_bolt==1.31.1
+
+# Config + HTTP
+python-dotenv==1.2.4
+requests==2.34.2
+
+# Vector DB (local, with built-in ONNX MiniLM embeddings on CPU)
+chromadb==1.5.9
+
+# LLM + agents (local llama.cpp server speaks the OpenAI API)
+langchain-openai==1.8.9
+langchain-core==1.9.4
+langgraph==1.3.3
+pydantic==2.14.4
+
+# Document output
+python-docx==1.2.0
