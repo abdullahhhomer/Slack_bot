@@ -11,7 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from openai import LengthFinishReasonError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 import ingest
 
@@ -187,3 +187,131 @@ def run_research(profile: ClientProfile) -> ResearchDigest:
         reply = llm.invoke(messages + [HumanMessage("Stop searching now and write your bullet-point summary.")])
 
     return {"searches": searches, "excerpts": list(excerpts.values()), "notes": reply.content}
+
+
+# --- Agent 3: Writer --------------------------------------------------------------------
+
+# Topics a section can cover. Except for "cover", they match the section_type labels of the
+# past-proposal chunks, so each section can be given only the examples for its own topics.
+Topic = Literal["cover", "executive_summary", "problem", "solution", "timeline", "budget", "next_steps", "other"]
+REQUIRED_TOPICS = {"cover", "executive_summary", "solution", "timeline", "budget", "next_steps"}
+
+
+class OutlineSection(BaseModel):
+    key: str = Field(pattern=r"^[a-z][a-z0-9_]*$", description="Short unique snake_case id, e.g. 'timeline'")
+    title: str = Field(description="Section heading as it will appear in the document")
+    purpose: str = Field(description="What this section must say for this client, in one sentence")
+    topics: list[Topic] = Field(min_length=1, max_length=3, description="Which topics this section covers")
+
+
+class Outline(BaseModel):
+    sections: list[OutlineSection] = Field(min_length=6, max_length=10)
+
+    @field_validator("sections")
+    @classmethod
+    def check_structure(cls, sections: list[OutlineSection]) -> list[OutlineSection]:
+        """The model chooses the structure; code only checks the hard requirements.
+        A failure here goes back to the model as an error message (structured_call retry)."""
+        keys = [s.key for s in sections]
+        if len(keys) != len(set(keys)):
+            raise ValueError(f"section keys must be unique, got {keys}")
+        if "cover" not in sections[0].topics:
+            raise ValueError("the first section must be the cover")
+        covered = {topic for s in sections for topic in s.topics}
+        if missing := REQUIRED_TOPICS - covered:
+            raise ValueError(f"no section covers these required topics: {sorted(missing)}")
+        return sections
+
+
+# We say which topics must be covered, not which sections to write or in what order.
+PLAN_PROMPT = """You plan the structure of a business proposal for a consultant's client.
+
+The proposal must cover these topics: cover, executive_summary, solution, timeline, budget, next_steps.
+You decide the sections: their titles, their order, whether topics are combined in one section or
+split, and any extra sections this client needs (for example risks, integrations or assumptions).
+Base this on what matters to this client.
+
+The first section is the cover: its title is the proposal's title, and it only holds who the
+proposal is for, who prepared it and the date.
+For each section give a short snake_case key, a title, one sentence on what it must say for this
+client, and the topics it covers."""
+
+WRITE_PROMPT = """You write one section of a business proposal for a consultant's client.
+
+Rules:
+- Facts about the client come only from the CLIENT PROFILE and WHAT THE CLIENT SAID.
+- The EXAMPLES are from proposals for other companies. Use them only to see how such a section is
+  usually written and what is typical (e.g. "similar projects take 4-6 months"). Never copy their
+  company names, numbers, systems or details: they are not true for this client.
+- If this section depends on one of the OPEN QUESTIONS, do not settle it yourself: state what was said
+  and add a marker like [TO CONFIRM: final budget ceiling with the board]. Do the same for anything
+  else that is missing.
+- Write only about this section's purpose. Other sections in the outline cover the other topics.
+- Write the section itself, addressed to the client. Never describe it ("This section ...").
+- Plain text only. Separate paragraphs with a blank line. Start bullet points with "- ".
+  No markdown headings, no bold, and do not repeat the section title.
+- Be specific and concise: about 80 to 250 words."""
+
+WRITER_TEMPERATURE = 0.3  # a little variety reads more naturally than temperature 0
+TRANSCRIPT_CHUNKS_PER_SECTION = 3
+EXAMPLES_PER_SECTION = 3
+COVER_INSTRUCTION = ("This is the cover page. Write only short lines: who the proposal is for, who prepared it, "
+                     "the date (use [TO CONFIRM: date] if unknown) and a one-sentence subtitle. At most 50 words.")
+
+
+def plan_outline(profile: ClientProfile, research: ResearchDigest) -> Outline:
+    """Writer stage 1: the model decides the proposal's structure."""
+    past_headings = sorted({e["heading"] for e in research["excerpts"]})
+    user = (f"Client profile:\n{profile.model_dump_json(indent=2)}\n\n"
+            f"Research notes on similar past proposals:\n{research['notes']}\n\n"
+            f"Section headings seen in those proposals (for reference only): {', '.join(past_headings)}")
+    return structured_call(Outline, PLAN_PROMPT, user)
+
+
+def _strip_repeated_title(content: str, title: str) -> str:
+    """Drop a first line that just repeats the section title (the model often does this)."""
+    lines = content.strip().splitlines()
+    if lines and lines[0].strip("#* ").lower() == title.strip().lower():
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def write_section(session_id: str, profile: ClientProfile, research: ResearchDigest,
+                  outline: Outline, section: OutlineSection, instruction: str = "") -> str:
+    """Write (or rewrite) one section. Used by the Writer and later by the Reviser.
+
+    Two retrievals feed each section:
+    - the client's own words: transcript chunks of this session, searched by the section's purpose
+    - examples: only the research excerpts whose section_type matches this section's topics,
+      so the timeline section sees past timelines and nothing else
+    """
+    transcript_hits = ingest.search_transcript(
+        session_id, f"{section.title}: {section.purpose}", k=TRANSCRIPT_CHUNKS_PER_SECTION)
+    examples = [e for e in research["excerpts"] if e["section_type"] in section.topics][:EXAMPLES_PER_SECTION]
+    outline_text = "\n".join(f"- {s.title}: {s.purpose}" for s in outline.sections)
+    open_questions = "\n".join(f"- {m.field}: {m.reason}" for m in profile.missing_or_unclear) or "(none)"
+    if "cover" in section.topics:
+        instruction = f"{COVER_INSTRUCTION}\n{instruction}".strip()
+
+    user = (f"CLIENT PROFILE:\n{profile.model_dump_json(indent=2, exclude={'missing_or_unclear'})}\n\n"
+            f"OPEN QUESTIONS (missing or unclear, not yet confirmed by the client):\n{open_questions}\n\n"
+            f"WHAT THE CLIENT SAID (transcript excerpts):\n"
+            + "\n\n---\n\n".join(hit["text"] for hit in transcript_hits) + "\n\n"
+            f"PROPOSAL OUTLINE:\n{outline_text}\n\n"
+            f"EXAMPLES FROM OTHER COMPANIES' PROPOSALS (style only, do not copy facts):\n"
+            + ("\n\n".join(f"[{e['heading']}]\n{e['text']}" for e in examples) or "(none)") + "\n\n"
+            f'Now write the section "{section.title}". Its purpose: {section.purpose}'
+            + (f"\n\n{instruction}" if instruction else ""))
+    reply = llm.bind(temperature=WRITER_TEMPERATURE).invoke([SystemMessage(WRITE_PROMPT), HumanMessage(user)])
+    return _strip_repeated_title(reply.content, section.title)
+
+
+def write_sections(session_id: str, profile: ClientProfile, research: ResearchDigest,
+                   outline: Outline, progress=lambda text: None) -> list[dict]:
+    """Writer stage 2: one plain-text LLM call per section. Returns [{key, title, content}]."""
+    sections = []
+    for i, section in enumerate(outline.sections, 1):
+        progress(f"Writing section {i}/{len(outline.sections)}: {section.title}…")
+        content = write_section(session_id, profile, research, outline, section)
+        sections.append({"key": section.key, "title": section.title, "content": content})
+    return sections
