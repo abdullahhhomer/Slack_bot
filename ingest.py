@@ -138,3 +138,59 @@ def list_industries() -> list[str]:
     """The industry values present in the proposals collection (valid filter values)."""
     metadatas = get_collection("proposals").get(include=["metadatas"])["metadatas"]
     return sorted({m["industry"] for m in metadatas})
+
+
+# --- Transcripts -------------------------------------------------------------------
+
+TRANSCRIPT_CHUNK_SIZE = 1500  # characters
+TRANSCRIPT_OVERLAP = 300      # characters of whole turns repeated at the start of the next chunk
+
+
+def chunk_transcript(text: str) -> list[str]:
+    """Split a transcript into chunks of whole speaker turns.
+
+    A turn is one paragraph ("Marcus: ..."), so no one is cut off mid-sentence. Turns are
+    packed into chunks of up to ~1500 chars. Each new chunk starts with the last turns of
+    the previous chunk (up to ~300 chars), so a question and its answer are not split apart.
+    A single turn longer than the chunk size becomes a chunk on its own.
+    """
+    turns = [t.strip() for t in re.split(r"\n\s*\n", text) if t.strip()]
+    chunks: list[str] = []
+    current: list[str] = []
+    for turn in turns:
+        if current and len("\n\n".join(current + [turn])) > TRANSCRIPT_CHUNK_SIZE:
+            chunks.append("\n\n".join(current))
+            # Overlap: carry over whole turns from the end, up to TRANSCRIPT_OVERLAP chars.
+            overlap: list[str] = []
+            for previous in reversed(current):
+                if len("\n\n".join([previous] + overlap)) > TRANSCRIPT_OVERLAP:
+                    break
+                overlap.insert(0, previous)
+            current = overlap
+        current.append(turn)
+    if current:
+        chunks.append("\n\n".join(current))
+    return chunks
+
+
+def add_transcript(session_id: str, upload_id: int, filename: str, text: str) -> int:
+    """Index one uploaded transcript for semantic search within its session. Returns the chunk count."""
+    chunks = chunk_transcript(text)
+    get_collection("transcripts").add(
+        ids=[f"{session_id}::{upload_id}::{i}" for i in range(len(chunks))],
+        documents=chunks,
+        metadatas=[{"session_id": session_id, "upload_id": upload_id, "filename": filename} for _ in chunks],
+    )
+    log.info("Indexed %s for %s: %d transcript chunks", filename, session_id, len(chunks))
+    return len(chunks)
+
+
+def search_transcript(session_id: str, query: str, k: int = 3) -> list[dict]:
+    """Semantic search over one session's transcripts only (metadata filter on session_id)."""
+    result = get_collection("transcripts").query(
+        query_texts=[query], n_results=k, where={"session_id": session_id},
+    )
+    return [
+        {"text": doc, "distance": round(dist, 3), **meta}
+        for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0])
+    ]
