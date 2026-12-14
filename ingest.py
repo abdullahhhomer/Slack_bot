@@ -30,6 +30,7 @@ SECTION_KEYWORDS = [
     ("solution", ["SOLUTION", "WHAT WE WILL BUILD", "TECHNICAL", "INTEGRATION", "DELIVERABLE"]),
     ("about", ["ABOUT"]),
 ]
+SECTION_TYPES = [section_type for section_type, _ in SECTION_KEYWORDS] + ["other"]
 
 _client = chromadb.PersistentClient(path=CHROMA_PATH, settings=Settings(anonymized_telemetry=False))
 
@@ -126,6 +127,14 @@ def search_proposals(query: str, industry: str | None = None,
         where=build_where(industry=industry, section_type=section_type),
     )
     return [
-        {"text": doc, "distance": round(dist, 3), **meta}
-        for doc, meta, dist in zip(result["documents"][0], result["metadatas"][0], result["distances"][0])
+        {"id": chunk_id, "text": doc, "distance": round(dist, 3), **meta}
+        for chunk_id, doc, meta, dist in zip(
+            result["ids"][0], result["documents"][0], result["metadatas"][0], result["distances"][0]
+        )
     ]
+
+
+def list_industries() -> list[str]:
+    """The industry values present in the proposals collection (valid filter values)."""
+    metadatas = get_collection("proposals").get(include=["metadatas"])["metadatas"]
+    return sorted({m["industry"] for m in metadatas})
