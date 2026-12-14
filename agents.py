@@ -4,13 +4,16 @@ All LLM calls go to the local llama.cpp server through its OpenAI-compatible API
 """
 import logging
 import os
-from typing import Literal
+from typing import Literal, TypedDict
 
 from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
+from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
 from openai import LengthFinishReasonError
 from pydantic import BaseModel, Field
+
+import ingest
 
 load_dotenv()
 log = logging.getLogger(__name__)
@@ -99,3 +102,88 @@ Rules:
 def run_intake(transcript: str) -> ClientProfile:
     """Agent 1: transcript -> structured ClientProfile, with gaps flagged instead of guessed."""
     return structured_call(ClientProfile, INTAKE_PROMPT, f"Transcript:\n\n{transcript}")
+
+
+# --- Agent 2: Research --------------------------------------------------------------
+
+RESEARCH_MAX_ITERATIONS = 5
+RESULTS_PER_SEARCH = 3
+
+SectionType = Literal[tuple(ingest.SECTION_TYPES)]
+
+
+@tool(parse_docstring=True, response_format="content_and_artifact")
+def search_proposals(query: str, industry: str | None = None,
+                     section_type: SectionType | None = None) -> tuple[str, list[dict]]:
+    """Semantic search over sections of past proposals written for other clients.
+
+    Args:
+        query: What to look for, in plain words, e.g. "syncing stock levels across warehouses".
+        industry: Only search proposals from this industry. Must be one of the known industries.
+        section_type: Only search this kind of section.
+    """
+    results = ingest.search_proposals(query, industry, section_type, k=RESULTS_PER_SEARCH)
+    note = ""
+    if not results and (industry or section_type):
+        # A filter that matches nothing is not useful to the agent: fall back to no filter.
+        results = ingest.search_proposals(query, k=RESULTS_PER_SEARCH)
+        note = (f"No results for industry={industry}, section_type={section_type}. "
+                "Showing unfiltered results instead.\n\n")
+        log.info("Filter industry=%s section_type=%s matched nothing; fell back to no filter",
+                 industry, section_type)
+    content = note + "\n\n".join(f"[{r['source']} | {r['section_type']}]\n{r['text']}" for r in results)
+    # content goes to the LLM; the raw results (artifact) go to our code for the digest.
+    return content, results
+
+
+class ResearchDigest(TypedDict):
+    searches: list[dict]   # the arguments of every search the agent ran
+    excerpts: list[dict]   # every distinct section retrieved, with source and metadata
+    notes: str             # the agent's summary of what is relevant and why
+
+
+RESEARCH_PROMPT = """You research past proposals to help a consultant write a new proposal for a client.
+
+Use the search_proposals tool 4 to 6 times:
+- the client's core problem, in your own words, without filters
+- the same problem filtered by the client's industry, if it matches a known industry
+- one search each with section_type "solution", "timeline" and "budget", to find example sections
+
+Known industries: {industries}. Only use one of these as the industry filter.
+
+When you have enough, stop calling the tool and reply with 3-5 short bullet points:
+which past proposals (file names) are most relevant to this client and why."""
+
+
+def run_research(profile: ClientProfile) -> ResearchDigest:
+    """Agent 2: decide what to search for, run the searches via tool calls, return a digest.
+
+    The tool loop is written out explicitly: the model either asks for tool calls (we run
+    them and send back the results) or answers in plain text (it is done).
+    """
+    system = RESEARCH_PROMPT.format(industries=", ".join(ingest.list_industries()))
+    messages = [
+        SystemMessage(system),
+        HumanMessage(f"Client profile:\n{profile.model_dump_json(indent=2, exclude={'missing_or_unclear'})}"),
+    ]
+    model_with_tools = llm.bind_tools([search_proposals])
+
+    searches: list[dict] = []
+    excerpts: dict[str, dict] = {}  # keyed by chunk id, so a section found twice is kept once
+    for _ in range(RESEARCH_MAX_ITERATIONS):
+        reply = model_with_tools.invoke(messages)
+        messages.append(reply)
+        if not reply.tool_calls:
+            break  # plain-text answer: the agent has finished searching
+        for call in reply.tool_calls:
+            tool_message = search_proposals.invoke(call)  # runs the search, returns a ToolMessage
+            messages.append(tool_message)
+            searches.append(call["args"])
+            for result in tool_message.artifact:
+                excerpts[result["id"]] = result
+            log.info("Research search %d: %s -> %d results", len(searches), call["args"], len(tool_message.artifact))
+    else:
+        # Still calling tools after the last iteration: ask for the summary without tools.
+        reply = llm.invoke(messages + [HumanMessage("Stop searching now and write your bullet-point summary.")])
+
+    return {"searches": searches, "excerpts": list(excerpts.values()), "notes": reply.content}
