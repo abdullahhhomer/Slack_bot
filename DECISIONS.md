@@ -55,3 +55,26 @@ Running log of design choices. Tidied into the final 1–2 page doc in the last 
 - **`response_format="content_and_artifact"`:** the tool returns text for the LLM **and** the raw result dicts for the code. The digest's `excerpts` are therefore exactly what Chroma returned (de-duplicated by chunk id), not the model's memory of it.
 - **Digest = `{searches, excerpts, notes}`.** `notes` is the agent's short "which proposals matter and why". It's LLM-written and can be wrong: in one run it called the fleet budget "~$50k" when it's $89,500. So the Writer gets the raw excerpts as the source of truth and the notes only as guidance.
 - **Prompt names the searches explicitly** (core problem, same filtered by industry, one each for solution/timeline/budget). With only "e.g." examples, the model skipped budget examples.
+
+## Transcript chunking (second RAG source)
+- **Chunked by speaker turn** (one paragraph = one turn), packed into chunks of up to ~1500 chars. Each chunk starts with the last whole turns of the previous one (up to ~300 chars of overlap), so a question and its answer are rarely split. Turns are never cut mid-sentence, so overlap is 0 when the last turn alone is longer than 300 chars (1 of 4 boundaries in the test transcript). The test transcript gives 5 chunks.
+- Metadata `session_id`, `upload_id`, `filename`. Every transcript search is filtered by `session_id`, so one consultant's clients never leak into another's answers.
+
+## Agent 3: Writer (plan, then write)
+- **Two stages, because a 9B model does much better with small tasks than with one huge JSON reply.**
+  1. **Plan:** structured output `Outline{sections: [{key, title, purpose, topics}]}`. The model picks titles, order, combining/splitting and extra sections. On the test transcript it chose e.g. "The Q3 2026 Rollout" and "Investment & Allocation".
+  2. **Write:** one plain-text call per section (the progress message "Writing section 3/6…" comes from this loop).
+- **Structure is not hardcoded, but requirements are enforced.** Each planned section is tagged with the `topics` it covers. A Pydantic validator checks that all required topics (cover, executive_summary, solution, timeline, budget, next_steps) are covered and that the first section is the cover. If not, the error goes back to the model via the `structured_call` retry. This was needed: the first version silently left out Next Steps.
+- **Per-section retrieval from both sources:** each section call gets (a) the client's own words, i.e. transcript chunks searched by the section's title and purpose, filtered by session, and (b) only the research excerpts whose `section_type` matches the section's topics (the timeline section sees past timelines only).
+- **Why the per-section filtering:** the first version gave every section all 15 past excerpts, and the model copied other clients' facts ("legacy WMS has no API", "$54,000", even the names Northgate and Summit) and repeated content across sections. After the fix every fact came from Brightline's own call (QuickBooks + Shopify, keep Raj's system, Atlanta Q3) and no other client's name leaked. The examples are explicitly labelled as other companies' proposals.
+- **Missing info:** the profile's `missing_or_unclear` items are passed as a separate **OPEN QUESTIONS** block. When they were buried in the profile JSON the model never wrote a `[TO CONFIRM: …]` marker. The DOCX highlights these markers in yellow so the consultant sees what to resolve.
+- The **cover** gets a short fixed instruction (who it's for, who prepared it, date, subtitle) because the model otherwise wrote three paragraphs of summary there. That is page-format guidance, not content structure.
+- `temperature=0.3` for prose; the code strips a repeated section title from the start of each section.
+- **Known limitations (9B model):** some sections still open with "This section…", a few generic details still leak from examples (e.g. "within 60 seconds"), the budget line items are plausible but invented, and the budget section explains the $50k-vs-range question in prose instead of adding a marker. The consultant fixes these through the revision loop. A larger model would reduce them.
+
+## Pipeline (LangGraph)
+- `StateGraph` over a typed `ProposalState` dict: `intake → research → plan → write`. Each node calls one agent and returns only the keys it adds. It's linear today, but the graph makes the data flow explicit and is where a conditional edge would go (e.g. stop after intake if the transcript has no client at all).
+- Results are saved to SQLite **inside the nodes** as soon as they exist, so a failure while writing doesn't lose the profile.
+- **Progress reporting** goes through a `notify` function passed in LangGraph's run `config`, so the graph knows nothing about Slack (the test script passes `print`, the bot passes `say`).
+- **Human in the loop, first touch point:** right after Intake the bot posts the `missing_or_unclear` list to Slack, before the slow writing starts.
+- **Upload handling:** save to SQLite → index in Chroma → re-run the pipeline on *all* of the session's transcripts combined → replace the sections → build DOCX → `files_upload_v2`. Non-`.txt` uploads are rejected with a message. A full run takes ~70 s on the RTX 5060.
