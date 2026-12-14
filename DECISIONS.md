@@ -78,3 +78,19 @@ Running log of design choices. Tidied into the final 1–2 page doc in the last 
 - **Progress reporting** goes through a `notify` function passed in LangGraph's run `config`, so the graph knows nothing about Slack (the test script passes `print`, the bot passes `say`).
 - **Human in the loop, first touch point:** right after Intake the bot posts the `missing_or_unclear` list to Slack, before the slow writing starts.
 - **Upload handling:** save to SQLite → index in Chroma → re-run the pipeline on *all* of the session's transcripts combined → replace the sections → build DOCX → `files_upload_v2`. Non-`.txt` uploads are rejected with a message. A full run takes ~70 s on the RTX 5060.
+
+## Agent 4: Router
+- **Job:** classify a text message as `question | revision | approve | other` (structured output with a `Literal`, so the grammar allows only those four values). File uploads are detected in code and never go through the Router: no LLM is needed to see that a message has a file.
+- It's a separate agent because routing is a different decision from answering or editing, and keeping the prompt tiny makes the 9B model reliable: 5/5 test messages correct, including "the budget is confirmed at $80k" → `revision`.
+- Routing to the next agent happens in the Slack handler (`handle_text`): question → Q&A, revision → Reviser, approve → resend the DOCX as approved, other → a short help message.
+
+## Agent 5: Q&A and Reviser
+- **Q&A = RAG over the client's own words.** It searches the `transcripts` collection **filtered by `session_id`**, and the model answers only from the 3 retrieved chunks, saying who said what, or "the transcript doesn't cover it" (tested: "Who is their CFO?" → not covered, no invented name).
+- **Query rewriting before search (found in testing).** Embedding the raw question "What did the client say about their deadline?" ranked the two chunks about the timeline 4th and 5th of 5: the filler words match every chunk of a client call equally. One small structured call first turns the question into a topical query ("deadline due date time schedule…"), and the right chunks then come first. It costs ~1 s.
+- **Revision touches exactly one section**, in two calls:
+  1. **Pick the target:** the schema is built at runtime with `create_model` so `key` is a `Literal` of the draft's *existing* section keys. The grammar makes an invented or misspelled key impossible.
+  2. **Rewrite** that section from its current text + the request + the profile + transcript chunks relevant to the request. Only that row is updated (`update_section`) and the DOCX is rebuilt from all rows. The test confirms the other 5 sections stay byte-for-byte identical.
+- **Human in the loop:** the consultant's message is treated as confirmed information ("the budget is confirmed at $80k"), so it resolves `[TO CONFIRM]` markers. This is how the gaps flagged after Intake get closed.
+- The Reviser has its own prompt instead of reusing the Writer's. It edits existing text ("keep the rest unless asked"), whereas the Writer writes from scratch with past examples. It doesn't need the research excerpts, which aren't stored.
+- **Approve** resends the current DOCX as the approved version. There's no separate "approved" state in the DB (not needed for the flow, so not built).
+- **Known limitations:** a correction that affects several sections (e.g. a new budget also mentioned in the executive summary) only updates the one picked section; the consultant can send a second request. Q&A sees 3 chunks, so it can miss facts that only appear elsewhere (e.g. job titles in the transcript header).
