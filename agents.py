@@ -94,6 +94,8 @@ Rules:
 - If something is not stated, use null (or an empty list).
 - If people disagree, do not pick one answer: record every statement in that field with who said it.
 - Resolve relative dates ("this year", "next year") using the date at the top of the transcript.
+- There may be several calls, in date order. A later call updates or replaces what was said earlier:
+  use the latest information, and do not flag a disagreement that a later call has resolved.
 - missing_or_unclear: at most ONE item per field, only for fields that are null, empty or contradictory.
   Do not list small details or repeat a field.
 - The consultant (the person running the call) is not a client stakeholder."""
@@ -324,9 +326,12 @@ class Route(BaseModel):
 
 ROUTER_PROMPT = """Classify a consultant's message about a proposal draft for their client.
 
-- question: asks about the client or what was said in the call ("what did they say about the deadline?")
-- revision: asks to change, add or remove something in the proposal, or gives a correction or new
-  information ("make the timeline more detailed", "the budget is confirmed at $80k")
+- question: asks for information and does not ask for any change, even when it mentions a topic
+  that is also a proposal section ("what's the budget?", "what did they say about the deadline?",
+  "who are the stakeholders?")
+- revision: asks to change, add or remove something in the proposal, even when phrased as a
+  question, or gives a correction or new information ("make the timeline more detailed",
+  "can you shorten the budget section?", "the budget is confirmed at $80k")
 - approve: says the draft is good or final ("looks good", "approved, thanks")
 - other: greetings, thanks or anything else"""
 
@@ -354,6 +359,11 @@ QA_PROMPT = """You answer a consultant's question about a client discovery call.
 Use only the transcript excerpts given. Say who said what. If the excerpts do not answer the
 question, say that the transcript doesn't cover it. Do not guess. Be brief: 2 to 5 sentences."""
 
+# Added only when the excerpts come from more than one call; with a single call it made the model
+# talk about "the most recent call" and treat later lines of the same call as corrections.
+QA_SEVERAL_CALLS = """The excerpts come from several calls, in the order the calls happened. If a later call
+changes something said earlier, the later call is the current answer: give it and mention the change."""
+
 
 def answer_question(session_id: str, question: str) -> str:
     """Q&A: RAG over this session's transcript chunks only (metadata filter on session_id).
@@ -365,8 +375,12 @@ def answer_question(session_id: str, question: str) -> str:
     query = structured_call(SearchQuery, QUERY_PROMPT, f"Question: {question}").query
     hits = ingest.search_transcript(session_id, query, k=QA_CHUNKS)
     log.info("Q&A search query %r -> %d chunks", query, len(hits))
+    # Search returns chunks by relevance; put them in call order so later calls read as updates.
+    hits.sort(key=lambda hit: hit["upload_id"])
     excerpts = "\n\n---\n\n".join(f"[{hit['filename']}]\n{hit['text']}" for hit in hits)
-    reply = llm.invoke([SystemMessage(QA_PROMPT),
+    several_calls = len({hit["upload_id"] for hit in hits}) > 1
+    system = f"{QA_PROMPT}\n\n{QA_SEVERAL_CALLS}" if several_calls else QA_PROMPT
+    reply = llm.invoke([SystemMessage(system),
                         HumanMessage(f"TRANSCRIPT EXCERPTS:\n{excerpts}\n\nQUESTION: {question}")])
     return reply.content.strip()
 
