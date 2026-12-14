@@ -228,10 +228,13 @@ class Outline(BaseModel):
 # We say which topics must be covered, not which sections to write or in what order.
 PLAN_PROMPT = """You plan the structure of a business proposal for a consultant's client.
 
-The proposal must cover these topics: cover, executive_summary, solution, timeline, budget, next_steps.
+The proposal must cover these topics: cover, executive_summary, solution, timeline,
+budget (a budget range), next_steps.
 You decide the sections: their titles, their order, whether topics are combined in one section or
 split, and any extra sections this client needs (for example risks, integrations or assumptions).
 Base this on what matters to this client.
+A reader must be able to find each required topic from the headings alone, so a section's title
+must name its topic in plain words (it can add more, e.g. "Timeline: Live Before Atlanta").
 
 The first section is the cover: its title is the proposal's title, and it only holds who the
 proposal is for, who prepared it and the date.
@@ -257,8 +260,16 @@ Rules:
 WRITER_TEMPERATURE = 0.3  # a little variety reads more naturally than temperature 0
 TRANSCRIPT_CHUNKS_PER_SECTION = 3
 EXAMPLES_PER_SECTION = 3
-COVER_INSTRUCTION = ("This is the cover page. Write only short lines: who the proposal is for, who prepared it, "
-                     "the date (use [TO CONFIRM: date] if unknown) and a one-sentence subtitle. At most 50 words.")
+# Content rules for some topics. They say what a section must contain, not what the proposal's
+# structure is: the planner still decides titles, order and how topics are combined.
+TOPIC_INSTRUCTIONS = {
+    "cover": ("This is the cover page. Write only short lines: who the proposal is for, who prepared it, "
+              "the date (use [TO CONFIRM: date] if unknown) and a one-sentence subtitle. At most 50 words."),
+    "budget": ("Give the budget as a range (low to high, e.g. \"$60,000 - $75,000\"), not a single figure, "
+               "and say what drives the low and the high end."),
+    "next_steps": ("Next steps are a short list of concrete actions for the coming weeks and who does each, "
+                   "not a project timeline."),
+}
 
 
 def plan_outline(profile: ClientProfile, research: ResearchDigest) -> Outline:
@@ -292,7 +303,7 @@ def write_section(session_id: str, profile: ClientProfile, research: ResearchDig
     examples = [e for e in research["excerpts"] if e["section_type"] in section.topics][:EXAMPLES_PER_SECTION]
     outline_text = "\n".join(f"- {s.title}: {s.purpose}" for s in outline.sections)
     open_questions = "\n".join(f"- {m.field}: {m.reason}" for m in profile.missing_or_unclear) or "(none)"
-    cover_instruction = f"\n\n{COVER_INSTRUCTION}" if "cover" in section.topics else ""
+    topic_rules = "".join(f"\n\n{TOPIC_INSTRUCTIONS[t]}" for t in section.topics if t in TOPIC_INSTRUCTIONS)
 
     user = (f"CLIENT PROFILE:\n{profile.model_dump_json(indent=2, exclude={'missing_or_unclear'})}\n\n"
             f"OPEN QUESTIONS (missing or unclear, not yet confirmed by the client):\n{open_questions}\n\n"
@@ -302,7 +313,7 @@ def write_section(session_id: str, profile: ClientProfile, research: ResearchDig
             f"EXAMPLES FROM OTHER COMPANIES' PROPOSALS (style only, do not copy facts):\n"
             + ("\n\n".join(f"[{e['heading']}]\n{e['text']}" for e in examples) or "(none)") + "\n\n"
             f'Now write the section "{section.title}". Its purpose: {section.purpose}'
-            + cover_instruction)
+            + topic_rules)
     reply = llm.bind(temperature=WRITER_TEMPERATURE).invoke([SystemMessage(WRITE_PROMPT), HumanMessage(user)])
     return _strip_repeated_title(reply.content, section.title)
 
