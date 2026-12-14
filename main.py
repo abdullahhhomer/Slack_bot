@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
+from db import init_db
 from ingest import ingest_proposals
 from slack_app import app as slack_app
 
@@ -41,6 +42,9 @@ async def lifespan(_: FastAPI):
             r"D:\Devdaa\models\start-huihui.ps1",
             LLM_BASE_URL,
         )
+
+    # Create the SQLite tables if they don't exist yet.
+    init_db()
 
     # Load past proposals into Chroma (files already ingested are skipped).
     ingest_proposals()
