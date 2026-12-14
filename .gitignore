@@ -1,0 +1,12 @@
+# Secrets
+.env
+
+# Generated at runtime (rebuilt from data/ and Slack uploads)
+chroma/
+state.db
+output/
+
+# Python
+.venv/
+__pycache__/
+*.pyc
